@@ -1,0 +1,24 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	fetch_sources(fetch_sources)
+	evangelist_agent(evangelist_agent)
+	reviewer_agent(reviewer_agent)
+	handle_review(handle_review)
+	save_draft(save_draft)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> fetch_sources;
+	evangelist_agent --> reviewer_agent;
+	fetch_sources --> evangelist_agent;
+	reviewer_agent -.-> evangelist_agent;
+	reviewer_agent -.-> handle_review;
+	reviewer_agent -.-> save_draft;
+	handle_review --> __end__;
+	save_draft --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
