@@ -181,5 +181,5 @@ curl -X POST localhost:8000/webhook/triage -H "X-API-Key: change-me" -H "Content
 ## 履歷可寫的成果句型
 
 - 設計並實作 RAG 知識庫（Chroma + 多語嵌入），自建 20 題評測集，命中率由 X% 提升至 Y%
-- 開發具工具呼叫能力的客服 Agent，整合訂單 DB 與知識庫，工單自動分流準確率達 Z%
+- 開發具工具呼叫能力的客服 Agent，整合訂單 DB 與知識庫，工單自動分流
 - 建立 AI 服務的驗證、稽核與人工覆核機制，通過內部資安審查

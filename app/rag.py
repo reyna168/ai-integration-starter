@@ -231,16 +231,28 @@ RAG_SYSTEM = (
     "引用時在句末標註來源編號，例如 [1]。"
 )
 
+NO_ANSWER = "知識庫中找不到相關資訊。"
+
+
+def build_prompt(question: str, hits: list[dict]) -> str:
+    """Single grounded prompt used by both /chat and /chat/stream."""
+    if not hits:
+        return f"{NO_ANSWER}問題：{question}"
+    docs = "\n".join(f'<doc id="{i+1}" source="{h["source"]}">{h["text"]}</doc>'
+                     for i, h in enumerate(hits))
+    return f"<documents>\n{docs}\n</documents>\n\n問題：{question}"
+
+
+def sources(hits: list[dict]) -> list[dict]:
+    return [{"id": i + 1, "source": h["source"], "distance": h["distance"],
+             "rerank_score": h["rerank_score"]} for i, h in enumerate(hits)]
+
 
 def answer(question: str, k: int = 4, history: list[dict] | None = None,
            metadata_filter: dict | None = None) -> dict:
     hits = retrieve(question, k, metadata_filter=metadata_filter)
     if not hits:
-        return {"answer": "知識庫中找不到相關資訊。", "sources": []}
-    docs = "\n".join(f'<doc id="{i+1}" source="{h["source"]}">{h["text"]}</doc>'
-                     for i, h in enumerate(hits))
-    prompt = f"<documents>\n{docs}\n</documents>\n\n問題：{question}"
+        return {"answer": NO_ANSWER, "sources": []}
+    prompt = build_prompt(question, hits)
     return {"answer": llm.chat(prompt, system=RAG_SYSTEM, history=history),
-            "sources": [{"id": i + 1, "source": h["source"], "distance": h["distance"],
-                         "rerank_score": h["rerank_score"]}
-                        for i, h in enumerate(hits)]}
+            "sources": sources(hits)}

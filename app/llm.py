@@ -5,6 +5,8 @@ import time
 import uuid
 from typing import Iterator
 
+from urllib.parse import urlparse
+
 from .config import settings
 
 log = logging.getLogger("llm")
@@ -12,11 +14,28 @@ _client = None
 
 
 def uses_ollama() -> bool:
-    return settings.llm_base_url.rstrip("/").endswith(":11434/v1")
+    provider = settings.llm_provider.strip().lower()
+    if provider == "ollama":
+        return True
+    if provider == "openai":
+        return False
+    parsed = urlparse(settings.llm_base_url)
+    host = (parsed.hostname or "").lower()
+    return parsed.port == 11434 or "ollama" in host
 
 
 def _ollama_api_url() -> str:
-    return settings.llm_base_url.rstrip("/")[:-3] + "/api/chat"
+    base = settings.llm_base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base + "/api/chat"
+
+
+def _ollama_options(max_tokens: int, temperature: float | None = None) -> dict:
+    options = {"num_predict": max_tokens, "num_ctx": settings.ollama_num_ctx}
+    if temperature is not None:
+        options["temperature"] = temperature
+    return options
 
 
 def get_client():
@@ -52,7 +71,7 @@ def completion(messages: list[dict], max_tokens: int = 1024, temperature: float 
         import httpx
         payload = {"model": settings.model, "messages": messages, "stream": False,
                    "think": False,
-                   "options": {"num_predict": max_tokens, "temperature": temperature}}
+                   "options": _ollama_options(max_tokens, temperature)}
         if tools:
             payload["tools"] = tools
         response = httpx.post(_ollama_api_url(), json=payload, timeout=180)
@@ -91,7 +110,7 @@ def stream(prompt: str, system: str = "", max_tokens: int = 1024,
     if uses_ollama():
         import httpx
         payload = {"model": settings.model, "messages": messages, "stream": True,
-                   "think": False, "options": {"num_predict": max_tokens}}
+                   "think": False, "options": _ollama_options(max_tokens)}
         with httpx.stream("POST", _ollama_api_url(), json=payload, timeout=180) as response:
             response.raise_for_status()
             for line in response.iter_lines():
@@ -117,7 +136,7 @@ def extract_structured(text: str, schema: dict, instruction: str, name: str = "r
             "model": settings.model,
             "messages": _messages(text, instruction + "\n請只輸出符合指定結構的 JSON。"),
             "stream": False, "think": False, "format": schema,
-            "options": {"num_predict": 1024},
+            "options": _ollama_options(1024),
         }, timeout=180)
         response.raise_for_status()
         content = response.json().get("message", {}).get("content", "{}")

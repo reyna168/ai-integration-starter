@@ -15,9 +15,36 @@ from .config import settings
 logging.basicConfig(level=logging.INFO)
 
 
+def _check_dependencies() -> None:
+    """Log clear warnings at startup instead of failing on the first request."""
+    if llm.uses_ollama():
+        base = settings.llm_base_url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        try:
+            import httpx
+            response = httpx.get(base + "/api/tags", timeout=3.0)
+            response.raise_for_status()
+            models = {item.get("name", "") for item in response.json().get("models", [])}
+            if settings.model not in models and f"{settings.model}:latest" not in models:
+                logging.warning("LLM model %r is not installed; run: ollama pull %s",
+                                settings.model, settings.model)
+        except Exception as exc:
+            logging.warning("could not reach Ollama at %s (%s); start `ollama serve`", base, exc)
+
+    if settings.task_always_eager:
+        return
+    try:
+        import redis
+        redis.from_url(settings.redis_url, socket_connect_timeout=2).ping()
+    except Exception as exc:
+        logging.warning("Redis unavailable (%s); /webhook/triage falls back to inline processing", exc)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    _check_dependencies()
     yield
 
 
@@ -41,7 +68,9 @@ class IngestReq(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "model": settings.model,
+            "vector_backend": "pgvector" if rag._use_pgvector() else "chroma",
+            "task_always_eager": settings.task_always_eager}
 
 
 @app.post("/ingest", dependencies=[Depends(require_key)])
@@ -74,20 +103,24 @@ def chat_stream(req: Ask):
     db.save_message(session_id, "user", req.question)
 
     def generate():
-        output = []
-        prompt = req.question
-        # For streamed RAG, pass retrieved documents into the same grounded prompt.
-        hits = rag.retrieve(prompt, metadata_filter=req.metadata_filter)
-        if hits:
-            docs = "\n".join(f'<doc id="{i+1}" source="{h["source"]}">{h["text"]}</doc>'
-                             for i, h in enumerate(hits))
-            prompt = f"<documents>\n{docs}\n</documents>\n\n問題：{prompt}"
-        else:
-            prompt = "知識庫中找不到相關資訊。問題：" + prompt
-        for part in llm.stream(prompt, system=rag.RAG_SYSTEM, history=history):
-            output.append(part)
-            yield part
-        db.save_message(session_id, "assistant", "".join(output))
+        output: list[str] = []
+        hits: list[dict] = []
+        try:
+            hits = rag.retrieve(req.question, metadata_filter=req.metadata_filter)
+            if not hits:
+                output.append(rag.NO_ANSWER)
+                yield rag.NO_ANSWER
+                return
+            prompt = rag.build_prompt(req.question, hits)
+            for part in llm.stream(prompt, system=rag.RAG_SYSTEM, history=history):
+                output.append(part)
+                yield part
+        finally:
+            answer = "".join(output)
+            if answer:
+                db.save_message(session_id, "assistant", answer)
+            db.audit("api", "rag_chat_stream",
+                     {"q": req.question, "sources": rag.sources(hits)})
     return StreamingResponse(generate(), media_type="text/plain; charset=utf-8",
                              headers={"X-Session-ID": session_id})
 
@@ -168,15 +201,24 @@ def triage_payload(p: TicketWebhook):
             "route": "human_review" if result["needs_human"] else "auto_draft"}
 
 
+def _triage_inline(p: TicketWebhook) -> dict:
+    return {"state": "SUCCESS", "mode": "inline", "result": triage_payload(p)}
+
+
 @app.post("/webhook/triage", dependencies=[Depends(require_key)], status_code=202)
 def triage(p: TicketWebhook):
+    if settings.task_always_eager:
+        return _triage_inline(p)
     try:
         from .tasks import process_triage
         task = process_triage.delay(p.model_dump())
     except Exception as exc:
-        logging.exception("could not enqueue triage webhook")
-        raise HTTPException(503, "triage queue unavailable; start Redis and a Celery worker") from exc
-    return {"job_id": task.id, "state": task.state}
+        if not settings.task_fallback_inline:
+            logging.exception("could not enqueue triage webhook")
+            raise HTTPException(503, "triage queue unavailable; start Redis and a Celery worker") from exc
+        logging.warning("triage queue unavailable (%s); processing inline", exc)
+        return _triage_inline(p)
+    return {"job_id": task.id, "state": task.state, "mode": "celery"}
 
 
 @app.get("/webhook/jobs/{job_id}", dependencies=[Depends(require_key)])
